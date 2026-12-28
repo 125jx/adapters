@@ -1,5 +1,6 @@
-"""Generate Harbor tasks from a local PhySciBench checkout and data snapshot."""
+"""Generate Harbor tasks from the verified PhySciBench data snapshot."""
 
+import hashlib
 import json
 import re
 import shutil
@@ -17,49 +18,44 @@ SUPPORTED_TYPES = {
 }
 
 
-def add_json_output_instruction(path: Path) -> None:
-    """Append the JSON contract to the upstream long-form judge prompt."""
-    instruction = '''  # Required JSON Output
-  Return exactly one valid JSON object matching the required response schema.
-  Use this structure (the values below are illustrative):
-  {{"evaluations": [{{"criterion": "criterion1", "criterion_name": "Name from the rubric", "reasoning": "Explanation of the assigned score", "score": 1}}]}}
-  Include each rubric criterion exactly once, using its original identifier and name.
-  Each score must be the integer 0 or 1. Escape quotes and newlines inside JSON strings.
-  Return JSON only. Do not include Markdown tables, code fences, or text outside the JSON object.
+SCOPE = json.loads(Path(__file__).with_name("scope.json").read_text(encoding="utf-8"))
+EXCLUDED_IDS = set(SCOPE["historical_oracle_exclusions"]) | set(SCOPE["instruction_exclusions"])
 
-'''
-    text = path.read_text(encoding="utf-8")
-    if "# Required JSON Output" in text:
-        return
-    pattern = r"(?ms)^(PhySciBench_LongForm: \|\n.*?)(?=^[^\s#]|\Z)"
-    text, count = re.subn(pattern, lambda match: match[0].rstrip() + "\n\n" + instruction, text)
-    if count != 1:
-        raise ValueError("Expected one PhySciBench_LongForm YAML prompt")
-    path.write_text(text, encoding="utf-8")
+# A pinned allowlist also keeps original-side runner code out of generated tasks.
+SCORER_LOCK = Path(__file__).with_name("scorer-sha256.json")
+
+
+def check_sha256(path: Path, expected: str) -> None:
+    with path.open("rb") as stream:
+        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    if actual != expected:
+        raise ValueError(f"SHA-256 mismatch for {path}: expected {expected}, got {actual}")
 
 
 class PhySciBenchAdapter:
     def __init__(
         self,
         output_dir: Path,
-        upstream_dir: Path,
         data_dir: Path,
         *,
         limit: int | None = None,
         overwrite: bool = False,
         task_ids: list[str] | None = None,
+        split: str = "release",
     ) -> None:
         self.output_dir = output_dir
-        self.upstream_dir = upstream_dir
         self.data_dir = data_dir
         self.limit = limit
         self.overwrite = overwrite
         self.task_ids = task_ids
+        self.split = split
 
     def run(self) -> None:
-        records = json.loads(
-            (self.data_dir / "physcibench.json").read_text(encoding="utf-8")
-        )
+        benchmark = self.data_dir / "physcibench.json"
+        if not benchmark.is_file():
+            raise FileNotFoundError(f"Missing {benchmark}. Run uv run python scripts/download_data.py.")
+        check_sha256(benchmark, SCOPE["data_sha256"]["physcibench.json"])
+        records = json.loads(benchmark.read_text(encoding="utf-8"))
         if not isinstance(records, list):
             raise ValueError("physcibench.json must contain a list of records")
         eligible = {}
@@ -76,18 +72,34 @@ class PhySciBenchAdapter:
                 raise ValueError(f"{task_id}: unsupported task type {task_type!r}")
             eligible[task_id] = record
 
-        requested = set(self.task_ids or [])
-        unsupported = requested - eligible.keys()
+        if self.split != "audit":
+            eligible = {task_id: record for task_id, record in eligible.items() if task_id not in EXCLUDED_IDS}
+        requested = self.task_ids or []
+        if self.split == "parity":
+            if requested or self.limit is not None:
+                raise ValueError("The parity split requires its complete fixed task list")
+            requested = SCOPE["parity_task_ids"]
+        unsupported = set(requested) - eligible.keys()
         if unsupported:
             raise ValueError(f"Unknown or excluded task IDs: {', '.join(sorted(unsupported))}")
         selected = [record for task_id, record in eligible.items() if not requested or task_id in requested]
         selected = selected[:self.limit]
 
-        for name in ("eval/score.py", "requirements.txt", "LICENSE"):
-            if not (self.upstream_dir / name).is_file():
-                raise FileNotFoundError(f"Missing upstream file: {self.upstream_dir / name}")
-        for record in selected:
-            self._attachments(record)
+        scorer_files = json.loads(SCORER_LOCK.read_text(encoding="utf-8"))
+        for name, digest in scorer_files.items():
+            check_sha256(TEMPLATE / "tests" / name, digest)
+        attachments = {pair for record in selected for pair in self._attachments(record)}
+        for source, relative in sorted(attachments):
+            check_sha256(source, SCOPE["data_sha256"][f"files/{relative.as_posix()}"])
+
+        if self.output_dir.is_dir() and not self.task_ids and self.limit is None:
+            selected_ids = {record["id"] for record in selected}
+            stale = sorted(
+                path.name for path in self.output_dir.glob("physci-*")
+                if path.name not in selected_ids
+            )
+            if stale:
+                raise ValueError(f"Output contains tasks outside the requested split: {', '.join(stale)}. Use a new directory.")
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
         generated = 0
@@ -137,7 +149,6 @@ class PhySciBenchAdapter:
         env = target / "environment"
         (env / "files").mkdir(exist_ok=True)
         (env / "files" / ".gitkeep").touch()
-        shutil.copyfile(self.upstream_dir / "requirements.txt", env / "requirements.txt")
 
         task = target / "task.toml"
         task.write_text(
@@ -148,7 +159,7 @@ class PhySciBenchAdapter:
         )
         instruction = target / "instruction.md"
         attachments = "\n".join(
-            f"- `/workspace/files/{filename}`" for filename in (record.get("files") or [])
+            f"- `files/{filename}`" for filename in (record.get("files") or [])
         )
         instruction.write_text(
             instruction.read_text(encoding="utf-8").format(
@@ -159,12 +170,6 @@ class PhySciBenchAdapter:
         )
 
         tests = target / "tests"
-        shutil.copytree(
-            self.upstream_dir / "eval", tests / "eval",
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "predict.py"),
-        )
-        add_json_output_instruction(tests / "eval" / "judge_templates.yaml")
-        shutil.copyfile(self.upstream_dir / "LICENSE", tests / "UPSTREAM-LICENSE")
         (tests / "sample.json").write_text(
             json.dumps([record], ensure_ascii=False) + "\n", encoding="utf-8"
         )

@@ -2,3 +2,5 @@
 /jobs/
 /.venv/
 __pycache__/
+
+source-data/
